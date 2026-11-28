@@ -18,6 +18,32 @@
 - 查询可用 `extra` 带临时听记试接，**只参与本次计算、不落库**，
   因此每次查询都基于同一份已提交听记和确认。
 
+## 联排排麦（无线腰包交接）
+
+同一个台本再排一次麦：给音响助理一张“哪一格把哪个腰包交给谁”的单子。
+
+- 至多 **4 个腰包**，每个填编号与**当前持包角色**；空闲包也可以填（`holder` 留空）。
+- 至多 **10 段**台本角色用麦时间；**15 秒一格，共 40 格**，起止格**首尾都算在内**。
+- 同一角色的时段不重叠；每段全程用同一个包；一个包同一时刻只给一人。
+- 换人要留**一格**直接交接，交接格**双方都不能在用麦**，且须在该包
+  **上次用完之后、下次开口之前**。
+- 空闲包领用也要一格交接；**原持有人接着用免交接**。
+- 音响助理**每格只办一次交接**（多条交接不能撞在同一格）。
+- 返回**交接次数最少**的一套方案：`assignments` 逐段列出用哪个包、
+  第几格谁交给谁；排不开返回 **409**（`/mic/validate` 则 200 + 原因）。
+
+### /docs 排麦演示
+
+1. `GET /scripts/demo/mic-demo` 查看演示腰包与 5 段用麦时间。
+2. `POST /scripts/demo/mic-schedule`，body `{"scenario":"default"}`
+   —— 只发生 1 次交接：鲁四凤第 10 格开口前，从闲置的 P3 领包（第 9 格交接）。
+3. `{"scenario":"collision"}` —— **交接撞在同一格**的自测用例：三个角色都在
+   第 2 格开口、三个包全空，每人的交接都只能放第 1 格，**409 无解**。
+4. `{"scenario":"collision_fixed"}` —— 同样时段，但三个包已在三位演员手上，
+   全部免交接，`handoff_count=0`。
+
+要排自己的场次，直接传 `packs` 与 `slots`（见 /docs 的请求示例）。
+
 ## 启动（Docker Compose）
 
 ```bash
@@ -64,6 +90,10 @@ uvicorn app.main:app --reload
 | DELETE | `/scripts/{id}/heard/{seq}/pin` | 撤销确认 |
 | DELETE | `/scripts/{id}/heard/{seq}` | 删除一条听记（其余序号不变） |
 | POST | `/scripts/demo/reset` | 重置演示台本 |
+| GET | `/scripts/{id}/mic-demo` | 查看排麦演示腰包与用麦时段 |
+| POST | `/scripts/{id}/mic-schedule` | 给该台本排麦（最少交接；排不开 409） |
+| POST | `/mic/schedule` | 独立排麦（不绑定台本） |
+| POST | `/mic/validate` | 试排校验（无解也 200，返回原因） |
 
 ## 测试
 
@@ -72,18 +102,34 @@ pip install -r requirements.txt pytest httpx
 python -m pytest tests/ -q
 ```
 
-- `tests/test_solver.py`：求解器纯函数单测（重句、窗口边界、pin、无解）。
-- `tests/test_api.py`：API 全流程（临时 SQLite），含回滚与临时听记不落库。
+- `tests/test_solver.py`：接词求解器单测（重句、窗口边界、pin、无解）。
+- `tests/test_api.py`：接词 API 全流程（临时 SQLite），含回滚与临时听记不落库。
+- `tests/test_mic_alloc.py`：排麦求解器单测；含与穷举对拍的最优性测试、
+  撞格/窗口/免交接规则、以及独立复核函数 `check_plan`。
+- `tests/test_mic_api.py`：排麦 API，含 `{"scenario":"collision"}` 撞格无解自测。
+
+## 排麦交接撞格自测
+
+```bash
+# 预期 409：三人都第 2 格开口、包全空，领包交接都只能占第 1 格
+curl -s -o /dev/null -w '%{http_code}\n' -X POST \
+  localhost:8000/scripts/demo/mic-schedule \
+  -H 'content-type: application/json' -d '{"scenario":"collision"}'
+# 预期 200、handoff_count=0：同组时段，但包已在手
+curl -s -X POST localhost:8000/scripts/demo/mic-schedule \
+  -H 'content-type: application/json' -d '{"scenario":"collision_fixed"}'
+```
 
 ## 目录结构
 
 ```
 app/
-  solver.py   核心求解器（纯函数，可达集合 DP）
-  db.py       SQLAlchemy 模型与会话
-  schemas.py  Pydantic 请求/响应模型
-  seed.py     演示台本（含重句）
-  main.py     FastAPI 路由与“操作→重算→无解回滚”事务
-tests/        pytest 测试
+  solver.py     接词核心求解器（纯函数，可达集合 DP）
+  mic_alloc.py  排麦核心求解器（纯函数，分支定界 + 交接格匹配）
+  db.py         SQLAlchemy 模型与会话
+  schemas.py    Pydantic 请求/响应模型
+  seed.py       演示台本（含重句）与排麦演示场次
+  main.py       FastAPI 路由与“操作→重算→无解回滚”事务
+tests/          pytest 测试
 Dockerfile, docker-compose.yml, requirements.txt
 ```

@@ -1,8 +1,11 @@
-"""FastAPI 接词（提词）服务。
+"""FastAPI 接词（提词）服务，附联排无线腰包排麦。
 
 事务约定：新记 / 更正 / 确认 / 改 max_gap 都是“先落库再整串重算”，
 若重算无解或确认非法，则回滚整个事务，原记录与原提词保持不变，
 并通过 409/422 返回回滚前状态的查询结果。
+
+排麦接口是无状态的：一次请求带齐腰包与用麦时段，同步返回最优交接方案，
+不写数据库；同一份输入每次得到同一套结果。
 """
 
 from __future__ import annotations
@@ -15,19 +18,42 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import seed
-from .db import Base, HeardRecord, Script, ScriptLine, SessionLocal, engine
+from .db import (
+    Base,
+    HeardRecord,
+    Script,
+    ScriptLine,
+    SessionLocal,
+    engine,
+)
+from .mic_alloc import (
+    GRID_COUNT,
+    GRID_SECONDS,
+    MicInputError as MicAllocInputError,
+    Pack as DomainPack,
+    Slot as DomainSlot,
+    allocate,
+)
 from .schemas import (
     CandidateOut,
+    HandoffOut,
     HeardCreate,
     HeardOut,
     HeardUpdate,
     LineOut,
     MaxGapPatch,
+    MicDemoOut,
+    MicDemoSlotOut,
+    MicScheduleOut,
+    MicScheduleRequest,
+    MicSlotIn,
+    PackIn,
     PinRequest,
     QueryRequest,
     QueryResultOut,
     ScriptCreate,
     ScriptOut,
+    SlotAssignmentOut,
 )
 from .solver import Heard, Line, SolverError, solve
 
@@ -83,6 +109,27 @@ app = FastAPI(
 
 查询时想继续试记，用 `POST /scripts/{id}/query` 在 `extra` 里带临时听记，
 **只参与本次计算、不写入数据库**，因此每次查询都基于同一份已提交数据。
+
+## 联排排麦（无线腰包交接）
+
+`POST /scripts/{id}/mic-schedule` 给指定台本排麦：传入至多 **4 个腰包**的编号与
+当前持包角色（空闲包 `holder` 留空也填进来），再填接下来至多 **10 段**
+台本角色的用麦时间。时间以 **15 秒一格**、共 **40 格**，起止格**首尾都算在内**。
+
+- 同一角色的时段互不重叠；每段全程用同一个包，一个包同一时刻只能给一人用。
+- 换人时留**一格**把包直接交给下一位，交接格双方都**不能**在用麦，
+  且须在该包**上次用完之后、下次开口之前**。
+- 空闲包领用也要一格交接；**原持有人接着用可免交接**。
+- 音响助理**每格只办一次交接**；返回**交接次数最少**的一套安排，
+  列出各段用哪个包、哪一格由谁交给谁；排不开返回 **409**（`/mic/validate`
+  仍返回 200，便于排练前反复试排）。
+
+试排演示（/docs 里可直接改用例）：
+
+- `GET /mic/demo` 查看演示腰包与时段；
+- `POST /scripts/demo/mic-schedule` 传 `{"scenario":"default"}` 按演示数据试排；
+- `{"scenario":"collision"}` 是**交接撞在同一格**的自测用例（预期 409 无解）；
+- `{"scenario":"collision_fixed"}` 同组时段但包已在手，免交接、有解。
 """,
 )
 
@@ -154,6 +201,33 @@ def _current_records(db: Session, script_id: str) -> list[HeardRecord]:
     ))
 
 
+def _mic_plan_out(plan) -> MicScheduleOut:
+    warnings = []
+    for h in plan.handoffs:
+        if h.from_role is None:
+            warnings.append(
+                f"第 {h.at} 格：{h.pack_id} 原为闲置，由音响助理直接交给"
+                f"{h.to_role}"
+            )
+    return MicScheduleOut(
+        solvable=plan.solvable,
+        reason=plan.reason,
+        grid_seconds=GRID_SECONDS,
+        grid_count=GRID_COUNT,
+        handoff_count=plan.handoff_count,
+        assignments=[
+            SlotAssignmentOut(**a.__dict__) for a in plan.assignments
+        ],
+        handoffs=[HandoffOut(**h.__dict__) for h in plan.handoffs],
+        warnings=warnings,
+        explored_states=plan.explored_states,
+    )
+
+
+def _require_script(db: Session, script_id: str) -> Script:
+    return _load_script(db, script_id)
+
+
 def _reject(db: Session, script_id: str, status_code: int, message: str,
             operation: str) -> HTTPException:
     """构造带回滚前查询快照的拒绝响应。
@@ -179,7 +253,11 @@ def _reject(db: Session, script_id: str, status_code: int, message: str,
 
 @app.get("/", tags=["meta"], summary="健康检查")
 def health() -> dict[str, str]:
-    return {"service": "stage-prompter", "docs": "/docs"}
+    return {
+        "service": "stage-prompter",
+        "docs": "/docs",
+        "mic_grid": f"{GRID_SECONDS}s x {GRID_COUNT}",
+    }
 
 
 # ---------- 台本管理 ----------
@@ -429,3 +507,84 @@ def delete_heard(script_id: str, seq: int,
     db.delete(record)
     db.commit()
     return _build_result(script, _current_records(db, script_id))
+
+
+# ---------- 排麦（无线腰包交接） ----------
+
+def _mic_demo_request(scenario: str) -> MicScheduleRequest:
+    sc = seed.DEMO_MIC_SCENARIOS.get(scenario)
+    if sc is None:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            detail=f"未知演示用例 {scenario}，可选："
+                   f"{', '.join(seed.DEMO_MIC_SCENARIOS)}",
+        )
+    return MicScheduleRequest(
+        packs=[PackIn(**p) for p in sc["packs"]],
+        slots=[MicSlotIn(**s) for s in sc["slots"]],
+    )
+
+
+def _resolve_mic_request(payload: MicScheduleRequest) -> MicScheduleRequest:
+    if payload.scenario is None:
+        return payload
+    return _mic_demo_request(payload.scenario)
+
+
+def _solve_mic(request: MicScheduleRequest) -> MicScheduleOut:
+    packs = [DomainPack(pack_id=p.pack_id, holder=p.holder)
+             for p in request.packs or []]
+    slots = [DomainSlot(role=s.role, start=s.start, end=s.end)
+             for s in request.slots or []]
+    try:
+        plan = allocate(packs, slots)
+    except MicAllocInputError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT,
+                            detail=str(exc))
+    return _mic_plan_out(plan)
+
+
+def _run_mic(request: MicScheduleRequest) -> MicScheduleOut:
+    """正式排麦：排不开以 409 返回完整结果（含无解原因）。"""
+    out = _solve_mic(request)
+    if not out.solvable:
+        raise HTTPException(status.HTTP_409_CONFLICT, detail=out.model_dump())
+    return out
+
+
+@app.get("/scripts/{script_id}/mic-demo", response_model=MicDemoOut,
+         tags=["mic"], summary="查看该台本的排麦演示腰包与用麦时段")
+def get_mic_demo(script_id: str, scenario: str = "default",
+                 db: Session = Depends(get_db)) -> MicDemoOut:
+    _require_script(db, script_id)
+    _mic_demo_request(scenario)  # 校验 scenario 存在
+    sc = seed.DEMO_MIC_SCENARIOS[scenario]
+    return MicDemoOut(
+        title=sc["title"],
+        grid_seconds=GRID_SECONDS,
+        packs=[PackIn(**p) for p in sc["packs"]],
+        slots=[MicDemoSlotOut(**s) for s in sc["slots"]],
+    )
+
+
+@app.post("/scripts/{script_id}/mic-schedule", response_model=MicScheduleOut,
+          tags=["mic"],
+          summary="给指定台本排麦：交接最少的腰包安排（排不开 409）")
+def mic_schedule(script_id: str, payload: MicScheduleRequest,
+                 db: Session = Depends(get_db)) -> MicScheduleOut:
+    _require_script(db, script_id)
+    return _run_mic(_resolve_mic_request(payload))
+
+
+@app.post("/mic/schedule", response_model=MicScheduleOut, tags=["mic"],
+          summary="独立排麦：交接最少的腰包安排（排不开 409）")
+def mic_schedule_standalone(payload: MicScheduleRequest) -> MicScheduleOut:
+    return _run_mic(_resolve_mic_request(payload))
+
+
+@app.post("/mic/validate", response_model=MicScheduleOut, tags=["mic"],
+          summary="试排：无解也返回 200 与原因，便于排练前反复试")
+def mic_validate(payload: MicScheduleRequest) -> MicScheduleOut:
+    return _solve_mic(_resolve_mic_request(payload))
+
+
